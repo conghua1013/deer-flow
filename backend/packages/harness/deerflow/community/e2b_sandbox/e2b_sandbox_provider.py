@@ -114,6 +114,9 @@ MAX_E2B_TIMEOUT = 24 * 60 * 60
 _MAX_MOUNT_FILE_SIZE = 100 * 1024 * 1024
 _MAX_MOUNT_TOTAL_SIZE = 512 * 1024 * 1024
 _MAX_MOUNT_FILES = 2000
+# Bound the number of multipart fields and the bytes buffered per request.
+_SKILL_BATCH_FILES = 128
+_SKILL_BATCH_BYTES = 2 * 1024 * 1024
 # These limits bound all uploads during one sandbox creation pass.
 _MAX_MOUNT_PASS_TOTAL_BYTES = 512 * 1024 * 1024
 _MAX_MOUNT_PASS_FILES = 2000
@@ -258,6 +261,54 @@ class _MountUploadBudget:
     def check_deadline(self) -> None:
         if self.expired:
             raise _MountPassLimitExceeded(_mount_deadline_reason(self.deadline_seconds))
+
+
+def _skill_upload_groups(files: list[tuple[Path, str, int]], budget: _MountUploadBudget) -> Iterator[list[tuple[Path, str, int]]]:
+    """Group small files without consuming capacity needed by an earlier, valid prefix."""
+    start = 0
+    while start < len(files):
+        file_limit = min(_SKILL_BATCH_FILES, _MAX_MOUNT_PASS_FILES - budget.attempted_files)
+        byte_limit = min(_SKILL_BATCH_BYTES, _MAX_MOUNT_PASS_TOTAL_BYTES - budget.attempted_bytes)
+        end = start
+        size = 0
+        while end < len(files) and end - start < file_limit:
+            _, target, file_size = files[end]
+            # Multipart encodes quotes and control characters in field filenames.
+            # Use the ordinary single-path upload when the literal name matters.
+            if size + file_size > byte_limit or not target.isprintable() or '"' in target or "\\" in target:
+                break
+            size += file_size
+            end += 1
+        # Large files use the streaming path. A file beyond the pass budget
+        # goes through the same capacity error as a non-batched mount.
+        end = max(start + 1, end)
+        yield files[start:end]
+        start = end
+
+
+def _write_skill_batch(client: E2BClientSandbox, group: list[tuple[Path, str, int]], budget: _MountUploadBudget) -> None:
+    entries = []
+    sizes = {}
+    for path, target, expected_size in group:
+        budget.check_deadline()
+        with path.open("rb") as fh:
+            data = fh.read(expected_size + 1)
+        if len(data) != expected_size:
+            raise ValueError(f"Mount file {path} changed during upload preflight")
+        entries.append({"path": target, "data": data})
+        sizes[target] = expected_size
+
+    budget.check_deadline()
+    budget.attempted_files += len(entries)
+    budget.attempted_bytes += sum(sizes.values())
+    # With byte payloads the SDK sends one multipart request. File handles
+    # default to a separate octet-stream POST per file on recent SDKs.
+    replies = client.files.write_files(entries)
+    confirmed = {reply.path for reply in replies} & sizes.keys()
+    budget.completed_files += len(confirmed)
+    budget.completed_bytes += sum(sizes[target] for target in confirmed)
+    if len(replies) != len(entries) or len(confirmed) != len(entries):
+        raise RuntimeError("E2B returned an incomplete skill batch acknowledgement")
 
 
 # Metadata keys we attach to every sandbox so we can discover ours via
@@ -2349,7 +2400,7 @@ class E2BSandboxProvider(SandboxProvider):
                 logger.debug("make_dir(%s) failed (continuing): %s", container_path, e)
 
             try:
-                self._upload_tree(client, host_path, container_path, read_only, budget=budget)
+                self._upload_tree(client, host_path, container_path, read_only, budget=budget, batch_skills=container_path.startswith(skills_root + "/"))
             except _MountPassLimitExceeded as e:
                 truncation_reason = str(e)
                 warn_pass_stopped(truncation_reason)
@@ -2453,6 +2504,7 @@ class E2BSandboxProvider(SandboxProvider):
                 destination,
                 True,
                 budget=budget,
+                batch_skills=True,
             )
 
     # ── Output mirroring ────────────────────────────────────────────────
@@ -2759,6 +2811,7 @@ class E2BSandboxProvider(SandboxProvider):
         *,
         budget: _MountUploadBudget | None = None,
         thread_resource: bool = False,
+        batch_skills: bool = False,
     ) -> None:
         """Recursively upload ``src`` into ``dest_dir`` inside the sandbox."""
         started_at = time.monotonic()
@@ -2810,9 +2863,19 @@ class E2BSandboxProvider(SandboxProvider):
                     rel = path.relative_to(src).as_posix()
                     add_file(path, f"{dest_dir}/{rel}")
 
+        if batch_skills and not thread_resource and budget is not None and callable(getattr(client.files, "write_files", None)):
+            groups = _skill_upload_groups(files, budget)
+        else:
+            groups = ([file] for file in files)
+        attempts_before = budget.attempted_files if budget is not None else 0
         upload_attempted = False
         try:
-            for path, target, expected_size in files:
+            for group in groups:
+                if len(group) > 1 and budget is not None:
+                    _write_skill_batch(client, group, budget)
+                    continue
+
+                path, target, expected_size = group[0]
                 if budget is not None:
                     budget.check_deadline()
                 if budget is not None and budget.attempted_files >= _MAX_MOUNT_PASS_FILES:
@@ -2849,6 +2912,8 @@ class E2BSandboxProvider(SandboxProvider):
                     budget.completed_files += 1
                     budget.completed_bytes += expected_size
         finally:
+            if budget is not None:
+                upload_attempted = budget.attempted_files > attempts_before
             if read_only and upload_attempted:
                 try:
                     chmod_target = files[0][1] if source_is_file else dest_dir

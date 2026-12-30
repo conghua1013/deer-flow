@@ -578,8 +578,8 @@ def test_sync_agent_skills_serializes_reset_and_upload_for_same_thread(
 
     first_projection_root = projections[0].public.parent
 
-    def blocking_upload(_client, source, _destination, _read_only, *, budget):
-        del budget
+    def blocking_upload(_client, source, _destination, _read_only, *, budget, batch_skills):
+        assert batch_skills
         if source.parent == first_projection_root and not first_upload_started.is_set():
             first_upload_started.set()
             assert allow_first_upload_to_finish.wait(timeout=5)
@@ -864,6 +864,191 @@ def test_sync_agent_skills_leaves_no_signature_after_upload_failure(
         )
 
     assert "/mnt/skills/.deerflow-projection-signature" not in client.files.store
+
+
+@contextmanager
+def _sdk_filesystem(monkeypatch, handle):
+    import inspect
+
+    import httpx
+    from e2b.connection_config import ConnectionConfig
+    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
+    from packaging.version import Version
+
+    config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
+    # e2b >= 2.64 takes one envd client in the constructor and reads through a
+    # second one it builds itself; earlier releases create the client lazily.
+    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
+    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
+        if takes_envd_api:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
+            files._envd_api_download = http
+        else:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
+            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+        yield files
+
+
+def test_projected_skills_share_one_multipart_request(monkeypatch, tmp_path):
+    import httpx
+
+    provider = _make_provider()
+    root = "/mnt/skills/public"
+    source = tmp_path / "skills"
+    (source / "demo").mkdir(parents=True)
+    payloads = {"demo/SKILL.md": b"# Demo", "demo/data.bin": b"\x00\xff"}
+    for name, data in payloads.items():
+        (source / name).write_bytes(data)
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda _: [(source, root, True)])
+    uploads = []
+
+    def handle(request):
+        uploads.append(request)
+        path = request.url.params.get("path")
+        paths = [path] if path else [f"{root}/{name}" for name in payloads]
+        return httpx.Response(200, json=[{"name": Path(item).name, "type": "file", "path": item} for item in paths])
+
+    with _sdk_filesystem(monkeypatch, handle) as files:
+        monkeypatch.setattr(files, "make_dir", lambda _: None)
+        client = FakeClient(files=files)
+        result = provider._apply_mounts(client)
+
+    assert len(uploads) == 1
+    request = uploads[0]
+    assert request.method == "POST" and request.url.path == "/files"
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    for name, data in payloads.items():
+        assert f'filename="{root}/{name}"'.encode() in request.content
+        assert data in request.content
+    assert result.attempted_files == result.completed_files == 2
+    assert result.attempted_bytes == result.completed_bytes == sum(map(len, payloads.values()))
+
+
+class BatchSkillFiles(FakeFilesAPI):
+    def __init__(self):
+        super().__init__()
+        self.batches = []
+        self.directories = []
+
+    def make_dir(self, path):
+        self.directories.append(path)
+
+    def write_files(self, entries):
+        self.batches.append(entries)
+        for entry in entries:
+            self.store[entry["path"]] = entry["data"]
+        return [SimpleNamespace(path=entry["path"]) for entry in entries]
+
+
+@pytest.mark.parametrize(("count_limit", "byte_limit"), [(2, 100), (100, 4)])
+def test_projected_skills_use_bounded_batches_only(monkeypatch, tmp_path, count_limit, byte_limit):
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    monkeypatch.setattr(mod, "_SKILL_BATCH_FILES", count_limit)
+    monkeypatch.setattr(mod, "_SKILL_BATCH_BYTES", byte_limit)
+    source = tmp_path / "skills"
+    nested = source / "skill"
+    nested.mkdir(parents=True)
+    for i in range(4):
+        (nested / f"{i}.txt").write_bytes(b"ab")
+    other = tmp_path / "configured"
+    other.mkdir()
+    (other / "one").touch()
+    (other / "two").touch()
+    provider = _make_provider()
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda user: [(source, "/mnt/skills/public", True)])
+    provider._config["mounts"] = [SimpleNamespace(host_path=str(other), container_path="/other", read_only=True)]
+    client = FakeClient(files=BatchSkillFiles())
+    result = provider._apply_mounts(client)
+    assert [len(batch) for batch in client.files.batches] == [2, 2]
+    assert {path for path, _ in client.files.write_calls} == {"/other/one", "/other/two"}
+    assert all(client.files.store[f"/mnt/skills/public/skill/{i}.txt"] == b"ab" for i in range(4))
+    assert "/mnt/skills/public/skill" not in client.files.directories
+    assert "chmod -R a-w /mnt/skills/public" in client.commands.calls
+    assert result.attempted_files == result.completed_files == 6
+    assert result.completed_bytes == 8
+
+
+@pytest.mark.parametrize("failure", ["lost_reply", "incomplete_reply"])
+def test_skill_batch_failure_charges_attempt_and_stops_strict_sync(monkeypatch, tmp_path, failure):
+    from deerflow.skills.projection import SkillProjectionPaths
+
+    projection = SkillProjectionPaths(**{name: tmp_path / name for name in ("public", "custom", "legacy", "integrations")})
+    for category in (projection.public, projection.custom, projection.legacy, projection.integrations):
+        category.mkdir()
+    for name in ("a", "b"):
+        (projection.public / name).write_bytes(b"s")
+    files = BatchSkillFiles()
+
+    def fail(entries):
+        files.batches.append(entries)
+        if failure == "lost_reply":
+            raise OSError("lost reply")
+        return [SimpleNamespace(path=entries[0]["path"])]
+
+    monkeypatch.setattr(files, "write_files", fail)
+    provider = _make_provider()
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda user: [(projection.public, "/mnt/skills/public", True)])
+    client = FakeClient(files=files)
+    result = provider._apply_mounts(client)
+    confirmed = int(failure == "incomplete_reply")
+    assert (result.attempted_files, result.attempted_bytes, result.completed_files, result.completed_bytes) == (2, 2, confirmed, confirmed)
+    assert not result.truncated
+    assert not files.write_calls
+    assert "chmod -R a-w /mnt/skills/public" in client.commands.calls
+    client.commands = FakeCommandsAPI(["SKILLS_RESET_OK"])
+    provider._sandboxes[client.sandbox_id] = _make_sandbox(client)
+    with pytest.raises(OSError if failure == "lost_reply" else RuntimeError):
+        provider.sync_agent_skills(client.sandbox_id, thread_id="t", user_id="u", projection=projection)
+    assert len(files.batches) == 2
+
+
+@pytest.mark.parametrize("limit", ["files", "bytes", "deadline"])
+def test_skill_batch_preserves_partial_pass_budget(monkeypatch, tmp_path, limit):
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    for i in range(5):
+        (tmp_path / f"{i}.txt").write_bytes(b"123")
+    provider = _make_provider()
+    files = BatchSkillFiles()
+    clock = _ReconciliationClock(1)
+    _bind_clock(monkeypatch, clock)
+    provider._config["mount_upload_deadline_seconds"] = 1
+    if limit == "files":
+        monkeypatch.setattr(mod, "_MAX_MOUNT_PASS_FILES", 2)
+    elif limit == "bytes":
+        monkeypatch.setattr(mod, "_MAX_MOUNT_PASS_TOTAL_BYTES", 7)
+    else:
+        monkeypatch.setattr(mod, "_SKILL_BATCH_FILES", 2)
+        original = files.write_files
+
+        def slow_upload(entries):
+            result = original(entries)
+            clock.now = 2.0
+            return result
+
+        monkeypatch.setattr(files, "write_files", slow_upload)
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda user: [(tmp_path, "/mnt/skills/public", True)])
+    client = FakeClient(files=files)
+    result = provider._apply_mounts(client)
+    assert result.truncated
+    assert result.attempted_files == result.completed_files == 2
+    assert result.attempted_bytes == result.completed_bytes == 6
+    assert len(files.batches) == 1
+    assert "chmod -R a-w /mnt/skills/public" in client.commands.calls
+
+
+@pytest.mark.parametrize(("dest", "content"), [("/mnt/skills/public", b"large"), ('/mnt/skills/quoted"name', b"x")])
+def test_skill_batch_streams_large_files_and_literal_multipart_names(monkeypatch, tmp_path, dest, content):
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    monkeypatch.setattr(mod, "_SKILL_BATCH_BYTES", 4)
+    for name in ("first", "second"):
+        (tmp_path / name).write_bytes(content)
+    files = BatchSkillFiles()
+    provider = _make_provider()
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda user: [(tmp_path, dest, True)])
+    result = provider._apply_mounts(FakeClient(files=files))
+    assert result.completed_files == 2
+    assert files.write_streamed == [True, True]
+    assert files.store == {f"{dest}/first": content, f"{dest}/second": content}
 
 
 def test_upload_tree_streams_file_contents(tmp_path):
@@ -6643,12 +6828,7 @@ def test_append_binary_preimage_through_real_filesystem(monkeypatch):
     # in-memory transport so a change in the SDK's GET decoding or multipart
     # encoding fails here, not only in production. The fake client above pins
     # the adapter's arguments; this pins the bytes that reach the wire.
-    import inspect
-
     import httpx
-    from e2b.connection_config import ConnectionConfig
-    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
-    from packaging.version import Version
 
     original = b"binary\xff\xfepayload"
     # A non-ASCII tail also pins the UTF-8 encoding of the appended chunk.
@@ -6667,17 +6847,7 @@ def test_append_binary_preimage_through_real_filesystem(monkeypatch):
             json=[{"name": "report.bin", "type": "file", "path": "/home/user/outputs/report.bin"}],
         )
 
-    config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
-    # e2b >= 2.64 takes one envd client in the constructor and reads through a
-    # second one it builds itself; earlier releases create the client lazily.
-    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
-    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
-        if takes_envd_api:
-            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
-            files._envd_api_download = http
-        else:
-            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
-            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+    with _sdk_filesystem(monkeypatch, handle) as files:
         sb = _make_sandbox(FakeClient(files=files))  # type: ignore[arg-type]
 
         sb.write_file("/mnt/user-data/outputs/report.bin", tail, append=True)
@@ -6709,26 +6879,13 @@ def test_read_file_non_utf8_through_real_filesystem(monkeypatch):
     # Put the double below the SDK, as the append pre-image test above does:
     # the real Filesystem must return raw bytes for format="bytes", and the
     # adapter must reject them instead of decoding with U+FFFD.
-    import inspect
-
     import httpx
-    from e2b.connection_config import ConnectionConfig
-    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
-    from packaging.version import Version
 
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.url.params["path"] == "/home/user/workspace/report.bin"
         return httpx.Response(200, content=b"binary\xff\xfepayload")
 
-    config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
-    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
-    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
-        if takes_envd_api:
-            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
-            files._envd_api_download = http
-        else:
-            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
-            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+    with _sdk_filesystem(monkeypatch, handle) as files:
         with pytest.raises(UnicodeDecodeError):
             _make_sandbox(FakeClient(files=files)).read_file("/mnt/user-data/workspace/report.bin")  # type: ignore[arg-type]
 

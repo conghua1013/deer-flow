@@ -2204,6 +2204,11 @@ Notes specific to `E2BSandboxProvider`:
   `/mnt/user-data/outputs/` (which is mapped to `home_dir/outputs/` inside the
   sandbox and surfaced through the standard artifact pipeline) to ship files
   back to the gateway.
+- Small files in managed skill projections share multipart uploads during
+  creation and per-agent skill sync. Each request groups up to 128 files
+  and 2 MiB of file data. Larger files, configured mounts and restored
+  thread data keep their individual uploads. The existing upload limits
+  count files and bytes across all requests.
 - `mount_upload_deadline_seconds` sets the per-sandbox time budget for mount
   uploads. The provider checks it before each mount, during directory preflight,
   and before each SDK write. The deadline does not interrupt active filesystem or
